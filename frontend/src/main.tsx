@@ -5,13 +5,16 @@ import App from './App.tsx'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { LikedArticlesProvider } from './contexts/LikedArticlesContext'
 import { LocalizationProvider } from './contexts/LocalizationContext'
+import { ReadLaterProvider } from './contexts/ReadLaterContext'
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary>
       <LocalizationProvider>
         <LikedArticlesProvider>
-          <App />
+          <ReadLaterProvider>
+            <App />
+          </ReadLaterProvider>
         </LikedArticlesProvider>
       </LocalizationProvider>
     </ErrorBoundary>

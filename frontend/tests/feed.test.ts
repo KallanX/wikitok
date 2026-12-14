@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { LANGUAGES } from "../src/languages";
-import { pagesFromPayload } from "../src/lib/wikiFeed";
+import { daysBefore, previousUtcDay, yesterdayUtcDay } from "../src/lib/feedCursor";
+import { loadFeed, pagesFromPayload } from "../src/lib/wikiFeed";
 import { looksSensitive, isDisambiguation } from "../src/lib/sensitive";
 import { appArticleHref, readFeedLocation, withVariant } from "../src/lib/variantUrl";
 import { languageFromNavigator } from "../src/lib/language";
@@ -50,8 +51,90 @@ describe("feed filters", () => {
 
   it("recognizes sensitive titles and disambiguation flags", () => {
     expect(looksSensitive("History of pornography")).toBe(true);
+    expect(looksSensitive("Hentai")).toBe(true);
     expect(looksSensitive("Sexual selection")).toBe(false);
+    expect(looksSensitive("Non-erotic art")).toBe(false);
+    expect(looksSensitive("Song of Songs", ["Category:Sexual selection"])).toBe(false);
+    expect(looksSensitive("Example", ["Category:Sexual content"])).toBe(true);
     expect(isDisambiguation({ title: "Mercury", pageprops: { disambiguation: "" } })).toBe(true);
+  });
+});
+
+describe("feed paging", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("walks topic results with gsroffset and then ends", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      const offset = new URL(url).searchParams.get("gsroffset");
+      const page = offset
+        ? { query: { pages: {} } }
+        : {
+            continue: { gsroffset: "20" },
+            query: {
+              pages: {
+                "9": {
+                  pageid: 9,
+                  title: "Atom",
+                  extract: "An atom is a basic unit of matter with a long enough introduction.",
+                  thumbnail: { source: "https://upload.wikimedia.org/atom.jpg", width: 80, height: 80 },
+                },
+              },
+            },
+          };
+      return Promise.resolve(new Response(JSON.stringify(page), { status: 200 }));
+    });
+
+    const first = await loadFeed({
+      lang: english,
+      topic: "science",
+      signal: AbortSignal.timeout(5_000),
+      hideSensitive: true,
+      seen: new Set(),
+      hidden: new Set(),
+    });
+    expect(first.articles.map((article) => article.title)).toEqual(["Atom"]);
+    expect(first.exhausted).toBe(false);
+    expect(first.cursor).toEqual({ gsroffset: "20" });
+    expect(calls[0]).not.toContain("gsrsort");
+
+    const second = await loadFeed({
+      lang: english,
+      topic: "science",
+      signal: AbortSignal.timeout(5_000),
+      hideSensitive: true,
+      seen: new Set([9]),
+      hidden: new Set(),
+      cursor: first.cursor,
+    });
+    expect(second.articles).toEqual([]);
+    expect(second.exhausted).toBe(true);
+    expect(new URL(calls.at(-1) || "").searchParams.get("gsroffset")).toBe("20");
+  });
+
+  it("asks For you to start from liked titles", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response("{}", { status: 500 })));
+    const empty = await loadFeed({
+      lang: english,
+      topic: "foryou",
+      signal: AbortSignal.timeout(5_000),
+      hideSensitive: true,
+      seen: new Set(),
+      hidden: new Set(),
+      seeds: [],
+    });
+    expect(empty.needsLikes).toBe(true);
+    expect(empty.exhausted).toBe(true);
+  });
+
+  it("moves popular cursors to the previous UTC day", () => {
+    expect(previousUtcDay("2026-03-01")).toBe("2026-02-28");
+    expect(daysBefore("2026-03-10", "2026-03-08")).toBe(2);
+    expect(yesterdayUtcDay(new Date("2026-03-10T12:00:00Z"))).toBe("2026-03-09");
   });
 });
 

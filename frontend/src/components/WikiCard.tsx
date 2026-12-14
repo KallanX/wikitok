@@ -10,11 +10,13 @@ import {
   Loader2,
   EyeOff,
   Layers,
+  Bookmark,
 } from "lucide-react";
 import { useLikedArticles } from "../hooks/useLikedArticles";
 import { ReaderModal } from "./ReaderModal";
 import { useShareArticle } from "../hooks/useShareArticle";
-import { ambientThumb } from "../lib/thumb";
+import { speakPlainText, whenVoicesReady } from "../lib/speech";
+import { ambientThumb, isOpaquePhoto } from "../lib/thumb";
 import { isRtlLanguage, languageIdFromArticle } from "../lib/language";
 import { appArticleHref } from "../lib/variantUrl";
 import type { WikiArticle } from "../lib/article";
@@ -31,6 +33,8 @@ interface WikiCardProps {
   topic: string;
   hideSensitive: boolean;
   onRelated: (article: WikiArticle) => void;
+  onReadLater: (article: WikiArticle) => void;
+  savedForLater?: boolean;
   onDismiss: (article: WikiArticle) => void;
   onOpenArticle: (article: WikiArticle) => void;
 }
@@ -46,33 +50,6 @@ function isSvg(url: string | undefined): boolean {
   return /\.svg(\?|$)/i.test(url || "");
 }
 
-function pickVoice(lang: string): SpeechSynthesisVoice | undefined {
-  const voices = window.speechSynthesis.getVoices();
-  const normalize = (value: string) => value.toLowerCase().replace(/_/g, "-");
-  const needle = normalize(lang);
-  const base = needle.split("-")[0];
-  return (
-    voices.find((voice) => normalize(voice.lang) === needle) ||
-    voices.find((voice) => normalize(voice.lang).startsWith(needle)) ||
-    voices.find((voice) => normalize(voice.lang).startsWith(base))
-  );
-}
-
-function whenVoicesReady(): Promise<void> {
-  if (window.speechSynthesis.getVoices().length > 0) return Promise.resolve();
-  return new Promise((resolve) => {
-    const timer = window.setTimeout(resolve, 400);
-    window.speechSynthesis.addEventListener(
-      "voiceschanged",
-      () => {
-        window.clearTimeout(timer);
-        resolve();
-      },
-      { once: true }
-    );
-  });
-}
-
 export function WikiCard({
   article,
   isActive,
@@ -80,12 +57,14 @@ export function WikiCard({
   topic,
   hideSensitive,
   onRelated,
+  onReadLater,
+  savedForLater = false,
   onDismiss,
   onOpenArticle,
 }: WikiCardProps) {
   const [imageLoaded, setImageLoaded] = useState(false);
   const [imageFailed, setImageFailed] = useState(false);
-  const [useCors, setUseCors] = useState(true);
+  const [useCors, setUseCors] = useState(() => !isOpaquePhoto(article.thumbnail?.source || ""));
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [speedIndex, setSpeedIndex] = useState(1);
   const [showReader, setShowReader] = useState(false);
@@ -153,26 +132,21 @@ export function WikiCard({
     await whenVoicesReady();
     if (!isActive) return;
 
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(
-      `${article.displaytitle}. ${article.extract || ""}`
-    );
-    utterance.lang = articleLanguage;
-    utterance.rate = SPEEDS[speedIndex] ?? 1;
-    const voice = pickVoice(articleLanguage);
-    if (voice) utterance.voice = voice;
-    utterance.onend = () => {
-      speakingRef.current = false;
-      setIsSpeaking(false);
-    };
-    utterance.onerror = () => {
-      speakingRef.current = false;
-      setIsSpeaking(false);
-    };
-
     speakingRef.current = true;
     setIsSpeaking(true);
-    window.speechSynthesis.speak(utterance);
+    speakPlainText({
+      text: `${article.displaytitle}. ${article.extract || ""}`,
+      lang: articleLanguage,
+      rate: SPEEDS[speedIndex] ?? 1,
+      onend: () => {
+        speakingRef.current = false;
+        setIsSpeaking(false);
+      },
+      onerror: () => {
+        speakingRef.current = false;
+        setIsSpeaking(false);
+      },
+    });
   };
 
   const spawnFloatingReaction = (x: number, y: number, type: "heart" | "broken") => {
@@ -234,7 +208,7 @@ export function WikiCard({
     setTrackedSource(thumbSource);
     setImageLoaded(false);
     setImageFailed(false);
-    setUseCors(true);
+    setUseCors(!isOpaquePhoto(thumbSource));
     setIsTransparent(isSvg(thumbSource));
     setAmbientSrc(thumbSource ? ambientThumb(thumbSource) : "");
     setAspectRatio(
@@ -254,6 +228,7 @@ export function WikiCard({
       setIsTransparent(true);
       return;
     }
+    if (isOpaquePhoto(article.thumbnail?.source || "")) return;
     try {
       const canvas = document.createElement("canvas");
       canvas.width = 16;
@@ -340,7 +315,7 @@ export function WikiCard({
       aria-label={article.displaytitle}
       lang={articleLanguage}
       dir={isRtlLanguage(articleLanguage) ? "rtl" : "ltr"}
-      className="h-[100dvh] min-h-[100dvh] w-full flex flex-col justify-between snap-start relative overflow-hidden bg-black select-none pt-[calc(6.75rem+env(safe-area-inset-top,0px))] sm:pt-20 md:pt-18 outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-300"
+      className="feed-screen w-full flex flex-col justify-between relative bg-black select-none pt-[calc(6.75rem+env(safe-area-inset-top,0px))] sm:pt-20 md:pt-18 outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-300"
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onDoubleClick={(event) => {
@@ -352,18 +327,20 @@ export function WikiCard({
     >
       {article.thumbnail?.source ? (
         <div className="absolute inset-0 overflow-hidden pointer-events-none">
-          <img
-            src={ambientSrc || article.thumbnail.source}
-            alt=""
-            aria-hidden="true"
-            crossOrigin="anonymous"
-            className={`w-full h-full object-cover blur-3xl scale-125 transition-opacity duration-700 ${blurClass}`}
-            onError={() => {
-              if (ambientSrc && ambientSrc !== article.thumbnail?.source) {
-                setAmbientSrc(article.thumbnail?.source || "");
-              }
-            }}
-          />
+          {isActive && (
+            <img
+              src={ambientSrc || article.thumbnail.source}
+              alt=""
+              aria-hidden="true"
+              crossOrigin="anonymous"
+              className={`w-full h-full object-cover blur-3xl scale-125 transition-opacity duration-700 ${blurClass}`}
+              onError={() => {
+                if (ambientSrc && ambientSrc !== article.thumbnail?.source) {
+                  setAmbientSrc(article.thumbnail?.source || "");
+                }
+              }}
+            />
+          )}
           <div className="absolute inset-0 bg-gradient-to-b from-black/60 via-black/20 to-black/85" />
         </div>
       ) : (
@@ -533,6 +510,17 @@ export function WikiCard({
             >
               <Layers className="w-3.5 h-3.5" />
               <span>Related</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onReadLater(article)}
+              className={`inline-flex items-center gap-1 text-xs transition-colors ${
+                savedForLater ? "text-blue-300" : "text-white/70 hover:text-white"
+              }`}
+              aria-pressed={savedForLater}
+            >
+              <Bookmark className={`w-3.5 h-3.5 ${savedForLater ? "fill-current" : ""}`} />
+              <span>{savedForLater ? "Saved" : "Read later"}</span>
             </button>
             <button
               type="button"

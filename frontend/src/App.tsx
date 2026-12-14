@@ -1,11 +1,14 @@
 import { useEffect, useRef, useCallback, useState } from "react";
 import { WikiCard } from "./components/WikiCard";
-import { Loader2, Search, X, Download, ChevronUp, BookOpen, History, Upload } from "lucide-react";
+import { Loader2, Search, X, Download, ChevronUp, BookOpen, History, Upload, Bookmark, Undo2 } from "lucide-react";
 import { LanguageSelector } from "./components/LanguageSelector";
 import { SearchDialog } from "./components/SearchDialog";
 import { HistoryDialog } from "./components/HistoryDialog";
 import { UpdatePrompt } from "./components/UpdatePrompt";
+import { InstallPrompt } from "./components/InstallPrompt";
+import { ReadLaterDialog } from "./components/ReadLaterDialog";
 import { useLikedArticles } from "./hooks/useLikedArticles";
+import { useReadLater } from "./hooks/useReadLater";
 import { useLocalization } from "./hooks/useLocalization";
 import { useWikiArticles } from "./hooks/useWikiArticles";
 import { useDialogBehavior } from "./hooks/useDialogBehavior";
@@ -29,6 +32,11 @@ function App() {
   const [showLikes, setShowLikes] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
+  const [showReadLater, setShowReadLater] = useState(false);
+  const [undoHide, setUndoHide] = useState<{ article: WikiArticle; index: number } | null>(null);
+  const [queueNote, setQueueNote] = useState<string | null>(null);
+  const [collectionName, setCollectionName] = useState("");
+  const [confirmDeleteCollection, setConfirmDeleteCollection] = useState(false);
   const [activeArticleForReader, setActiveArticleForReader] = useState<WikiArticle | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [collectionFilter, setCollectionFilter] = useState("all");
@@ -53,22 +61,30 @@ function App() {
   const pendingScroll = useRef<number | null>(null);
   const articlesRef = useRef<WikiArticle[]>([]);
 
+  const { likedArticles, toggleLike, storageWarning, setCollections, renameCollection, deleteCollection, importLikes } =
+    useLikedArticles();
+  const { readLater, saveForLater, removeForLater, isSavedForLater } = useReadLater();
+  const { currentLanguage } = useLocalization();
+  const likeTitles = likedArticles
+    .filter((article) => !article.lang || article.lang === currentLanguage.id)
+    .slice(0, 5)
+    .map((article) => article.title);
   const {
     articles,
     loading,
     isFetchingMore,
     error,
     exhausted,
+    needsLikes,
     topic,
     setTopic,
     fetchArticles,
     retry,
     openArticle,
     dismissArticle,
+    restoreArticle,
     loadRelated,
-  } = useWikiArticles(hideSensitive);
-  const { likedArticles, toggleLike, storageWarning, setCollections, importLikes } = useLikedArticles();
-  const { currentLanguage } = useLocalization();
+  } = useWikiArticles(hideSensitive, likeTitles);
   const feedKey = `${currentLanguage.id}:${topic}`;
   const [seenFeed, setSeenFeed] = useState(feedKey);
   if (seenFeed !== feedKey) {
@@ -132,35 +148,51 @@ function App() {
     return () => observer.disconnect();
   }, [handleObserver]);
 
+  const commitVisibleIndex = useCallback(
+    (force: boolean) => {
+      const root = containerRef.current;
+      if (!root || Date.now() < observerLock.current) return;
+      const height = root.clientHeight;
+      if (height <= 0) return;
+      const position = root.scrollTop / height;
+      const index = Math.round(position);
+      // Ignore the middle of a swipe so a fast flick does not record every card it passes.
+      if (!force && Math.abs(position - index) > 0.18) return;
+      if (index !== activeIndexRef.current && index >= 0 && index < articlesRef.current.length) {
+        rememberIndex(index);
+      }
+    },
+    [rememberIndex]
+  );
+
   useEffect(() => {
     const root = containerRef.current;
     if (!root) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (Date.now() < observerLock.current) return;
-        const best = entries
-          .filter((entry) => entry.isIntersecting)
-          .sort((a, b) => b.intersectionRatio - a.intersectionRatio)[0];
-        if (!best) return;
-        const index = Number((best.target as HTMLElement).dataset.index);
-        if (Number.isFinite(index) && index !== activeIndexRef.current && index >= 0 && index < articles.length) {
-          rememberIndex(index);
-        }
-      },
-      { root, threshold: [0.6, 0.8] }
-    );
-    root.querySelectorAll<HTMLElement>("[data-feed-card]").forEach((card) => observer.observe(card));
-    return () => observer.disconnect();
-  }, [articles.length, rememberIndex]);
+    const onScrollEnd = () => commitVisibleIndex(true);
+    root.addEventListener("scrollend", onScrollEnd);
+    return () => root.removeEventListener("scrollend", onScrollEnd);
+  }, [commitVisibleIndex]);
+
+  useEffect(() => {
+    if (!undoHide) return;
+    const timer = window.setTimeout(() => setUndoHide(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [undoHide]);
+
+  useEffect(() => {
+    if (!queueNote) return;
+    const timer = window.setTimeout(() => setQueueNote(null), 2500);
+    return () => window.clearTimeout(timer);
+  }, [queueNote]);
+
+  useEffect(() => {
+    articlesRef.current = articles;
+  });
 
   useEffect(() => {
     if (error || exhausted) return;
     if (articles.length > 0 && articles.length - activeArticleIndex <= 8) fetchArticles();
   }, [activeArticleIndex, articles.length, fetchArticles, error, exhausted]);
-
-  useEffect(() => {
-    articlesRef.current = articles;
-  });
 
   useEffect(() => {
     activeIndexRef.current = 0;
@@ -215,12 +247,23 @@ function App() {
   const handleScroll = () => {
     if (!containerRef.current) return;
     if (containerRef.current.scrollTop > 50 && !hasScrolled) setHasScrolled(true);
+    commitVisibleIndex(false);
   };
+
+  const hideArticle = useCallback(
+    (article: WikiArticle) => {
+      const index = articles.findIndex((item) => likeKey(item) === likeKey(article));
+      dismissArticle(article);
+      setUndoHide({ article, index: Math.max(0, index) });
+      setConfirmDeleteCollection(false);
+    },
+    [articles, dismissArticle]
+  );
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
-      if (showAbout || showLikes || showSearch || showHistory || activeArticleForReader) return;
+      if (showAbout || showLikes || showSearch || showHistory || showReadLater || activeArticleForReader) return;
 
       if (event.key === "ArrowDown" || event.key.toLowerCase() === "j") {
         event.preventDefault();
@@ -237,19 +280,46 @@ function App() {
         if (event.repeat) return;
         event.preventDefault();
         const currentArticle = articles[activeIndexRef.current];
-        if (currentArticle) dismissArticle(currentArticle);
+        if (currentArticle) hideArticle(currentArticle);
       } else if (event.key === "Escape") {
         setShowAbout(false);
         setShowLikes(false);
         setShowSearch(false);
         setShowHistory(false);
+        setShowReadLater(false);
         setActiveArticleForReader(null);
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [articles, showAbout, showLikes, showSearch, showHistory, activeArticleForReader, toggleLike, dismissArticle, scrollToIndex]);
+  }, [articles, showAbout, showLikes, showSearch, showHistory, showReadLater, activeArticleForReader, toggleLike, hideArticle, scrollToIndex]);
+
+  const shareCollection = async (name: string) => {
+    const selected = likedArticles.filter((article) => (article.collections ?? []).includes(name));
+    const text = selected.map((article) => articleLabel(article)).join("\n");
+    if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+      try {
+        await navigator.share({ title: `WikiTok · ${name}`, text, url: window.location.origin });
+        return;
+      } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") return;
+      }
+    }
+    downloadJson(
+      `wikitok-${name.replace(/\s+/g, "-").toLowerCase()}.json`,
+      selected.map((article) => ({
+        title: article.title,
+        displaytitle: article.displaytitle,
+        lang: article.lang ?? null,
+        url: article.url,
+        extract: article.extract,
+        pageid: article.pageid,
+        thumbnail: article.thumbnail?.source || null,
+        collections: article.collections ?? [],
+      }))
+    );
+  };
 
   const showArticle = (article: WikiArticle) => {
     pendingScroll.current = 0;
@@ -309,7 +379,7 @@ function App() {
       role="feed"
       aria-busy={loading}
       aria-label="Wikipedia articles"
-      className="h-[100dvh] min-h-[100dvh] w-full bg-black text-white overflow-y-scroll snap-y snap-mandatory hide-scroll relative"
+      className="feed-scroller w-full bg-black text-white overflow-y-scroll hide-scroll relative"
     >
       <header className="fixed top-0 left-0 right-0 z-40 px-4 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))] flex items-center justify-between gap-2 pointer-events-none">
         <div className="pointer-events-auto flex items-center gap-2 min-w-0">
@@ -347,6 +417,18 @@ function App() {
             aria-label="Recently viewed"
           >
             <History className="w-4 h-4" />
+          </button>
+          <button
+            onClick={() => setShowReadLater(true)}
+            className="p-2 rounded-full bg-black/40 hover:bg-black/60 border border-white/10 text-white/80 relative"
+            aria-label="Read later"
+          >
+            <Bookmark className="w-4 h-4" />
+            {readLater.length > 0 && (
+              <span className="absolute -top-1 -end-1 min-w-4 h-4 px-1 rounded-full bg-blue-500 text-white text-[10px] font-bold flex items-center justify-center">
+                {readLater.length > 9 ? "9+" : readLater.length}
+              </span>
+            )}
           </button>
           <button
             onClick={() => setShowAbout(true)}
@@ -417,8 +499,8 @@ function App() {
             </div>
             <p className="text-gray-300 text-sm md:text-base mb-4 leading-relaxed">
               A TikTok-style vertical feed for discovering Wikipedia articles in multiple languages.
-              Popular and Today follow what people are reading. The other chips follow Wikipedia's topic index,
-              shuffled each visit.
+              Popular and Today keep paging through what people are reading. For you follows articles you have liked.
+              The other chips walk Wikipedia's topic index.
             </p>
             <label className="flex items-center justify-between gap-3 text-sm text-gray-200 border border-white/10 rounded-xl px-3 py-2 mb-4">
               <span>Hide sensitive topics</span>
@@ -513,11 +595,55 @@ function App() {
               <Search className="w-4 h-4 text-white/50 absolute start-3.5 top-1/2 -translate-y-1/2" />
             </div>
             <div className="flex gap-2 overflow-x-auto pb-3">
-              <button type="button" onClick={() => setCollectionFilter("all")} className={`px-2.5 py-1 rounded-full text-xs ${collectionFilter === "all" ? "bg-white text-black" : "bg-white/10"}`}>All</button>
+              <button type="button" onClick={() => { setCollectionFilter("all"); setConfirmDeleteCollection(false); }} className={`px-2.5 py-1 rounded-full text-xs ${collectionFilter === "all" ? "bg-white text-black" : "bg-white/10"}`}>All</button>
               {collectionNames.map((name) => (
-                <button key={name} type="button" onClick={() => setCollectionFilter(name)} className={`px-2.5 py-1 rounded-full text-xs ${collectionFilter === name ? "bg-white text-black" : "bg-white/10"}`}>{name}</button>
+                <button key={name} type="button" onClick={() => { setCollectionFilter(name); setCollectionName(name); setConfirmDeleteCollection(false); }} className={`px-2.5 py-1 rounded-full text-xs ${collectionFilter === name ? "bg-white text-black" : "bg-white/10"}`}>{name}</button>
               ))}
             </div>
+            {collectionFilter !== "all" && (
+              <form
+                className="flex flex-wrap gap-2 mb-3"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const name = collectionName.trim();
+                  if (!name) return;
+                  renameCollection(collectionFilter, name);
+                  setCollectionFilter(name);
+                  setConfirmDeleteCollection(false);
+                }}
+              >
+                <label className="sr-only" htmlFor="rename-collection">Collection name</label>
+                <input
+                  id="rename-collection"
+                  value={collectionName}
+                  onChange={(event) => setCollectionName(event.target.value)}
+                  className="flex-1 min-w-32 bg-black/30 text-xs text-white px-2 py-1.5 rounded-lg border border-white/10"
+                />
+                <button type="submit" className="px-2.5 py-1 rounded-full bg-white/10 text-xs">Rename</button>
+                <button
+                  type="button"
+                  onClick={() => void shareCollection(collectionFilter)}
+                  className="px-2.5 py-1 rounded-full bg-white/10 text-xs"
+                >
+                  Share
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!confirmDeleteCollection) {
+                      setConfirmDeleteCollection(true);
+                      return;
+                    }
+                    deleteCollection(collectionFilter);
+                    setCollectionFilter("all");
+                    setConfirmDeleteCollection(false);
+                  }}
+                  className="px-2.5 py-1 rounded-full bg-red-500/20 text-red-200 text-xs"
+                >
+                  {confirmDeleteCollection ? "Confirm delete" : "Delete"}
+                </button>
+              </form>
+            )}
             <div className="flex-1 overflow-y-auto min-h-0 space-y-3 pe-1">
               {filteredLikedArticles.length === 0 ? (
                 <div className="h-48 flex items-center justify-center text-white/50 text-sm">
@@ -594,6 +720,14 @@ function App() {
       {showHistory && (
         <HistoryDialog articles={history} onClose={() => setShowHistory(false)} onOpen={showArticle} />
       )}
+      {showReadLater && (
+        <ReadLaterDialog
+          articles={readLater}
+          onClose={() => setShowReadLater(false)}
+          onOpen={showArticle}
+          onRemove={removeForLater}
+        />
+      )}
 
       {articles.map((article, index) => {
         const key = `${article.lang ?? "article"}-${article.pageid}`;
@@ -603,7 +737,7 @@ function App() {
               key={key}
               data-feed-card
               data-index={index}
-              className="h-[100dvh] min-h-[100dvh] w-full snap-start"
+              className="feed-screen w-full"
               aria-hidden="true"
             />
           );
@@ -616,9 +750,15 @@ function App() {
             topic={topic}
             hideSensitive={hideSensitive}
             isActive={index === activeArticleIndex}
-            onDismiss={dismissArticle}
+            onDismiss={hideArticle}
+            savedForLater={isSavedForLater(article)}
+            onReadLater={(current) => {
+              if (isSavedForLater(current)) removeForLater(current);
+              else saveForLater(current);
+            }}
             onOpenArticle={openArticle}
             onRelated={(current) => {
+              if (saveForLater(current)) setQueueNote("Saved the open article to Read later.");
               pendingScroll.current = index + 1;
               void loadRelated(current).then((added) => {
                 if (added === 0) pendingScroll.current = null;
@@ -628,10 +768,19 @@ function App() {
         );
       })}
 
-      <div ref={observerTarget} className="h-10 -mt-1" />
+      <div ref={observerTarget} className="h-px w-full" aria-hidden="true" />
 
-      {exhausted && (
-        <div className="h-[100dvh] min-h-[100dvh] w-full snap-start flex flex-col items-center justify-center gap-3 text-white/70 px-6 text-center">
+      {needsLikes && articles.length === 0 && !loading && (
+        <div className="feed-screen w-full flex flex-col items-center justify-center gap-3 text-white/70 px-6 text-center">
+          <p className="text-sm">Like a few articles and For you will follow them.</p>
+          <button type="button" onClick={() => setTopic("all")} className="px-4 py-2 rounded-full bg-white text-black text-sm font-semibold">
+            Back to random
+          </button>
+        </div>
+      )}
+
+      {exhausted && !needsLikes && (
+        <div className="feed-screen w-full flex flex-col items-center justify-center gap-3 text-white/70 px-6 text-center">
           <p className="text-sm">
             {articles.length === 0 ? "Nothing else turned up for this topic." : "You've reached the end of this topic."}
           </p>
@@ -649,7 +798,7 @@ function App() {
       )}
 
       {loading && articles.length === 0 && !error && (
-        <div className="h-[100dvh] w-full flex flex-col items-center justify-center gap-3 text-white/80">
+        <div className="feed-screen w-full flex flex-col items-center justify-center gap-3 text-white/80">
           <Loader2 className="h-8 w-8 animate-spin text-blue-400" />
           <span className="text-sm font-medium tracking-wide">
             {online ? "Discovering articles..." : "You're offline. Reconnect to load new articles."}
@@ -658,7 +807,7 @@ function App() {
       )}
 
       {!loading && !online && articles.length === 0 && (
-        <div className="h-[100dvh] w-full flex flex-col items-center justify-center gap-3 text-white/80 px-6 text-center">
+        <div className="feed-screen w-full flex flex-col items-center justify-center gap-3 text-white/80 px-6 text-center">
           <p className="text-sm">You're offline. Saved likes and history are still on this device.</p>
           <button type="button" onClick={() => setShowLikes(true)} className="px-4 py-2 rounded-full bg-white text-black text-sm font-semibold">
             Open likes
@@ -670,7 +819,7 @@ function App() {
         <div
           className={`${
             articles.length === 0
-              ? "h-[100dvh] w-full"
+              ? "feed-screen w-full"
               : "fixed bottom-[max(4.5rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-30 max-w-sm w-[calc(100%-2rem)]"
           } flex flex-col items-center justify-center gap-3 text-center text-white/80 px-6`}
         >
@@ -693,6 +842,28 @@ function App() {
           onClose={() => setActiveArticleForReader(null)}
         />
       )}
+      {undoHide && (
+        <div className="fixed bottom-[max(4.5rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 rounded-full bg-gray-900/95 border border-white/15 px-4 py-2 text-sm shadow-2xl">
+          <span>Hidden</span>
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 text-blue-300 font-semibold"
+            onClick={() => {
+              restoreArticle(undoHide.article, undoHide.index);
+              setUndoHide(null);
+            }}
+          >
+            <Undo2 className="w-3.5 h-3.5" />
+            Undo
+          </button>
+        </div>
+      )}
+      {queueNote && (
+        <div role="status" className="fixed top-[max(5.5rem,env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-40 rounded-full bg-black/80 border border-white/15 px-3 py-1.5 text-xs text-white/80">
+          {queueNote}
+        </div>
+      )}
+      <InstallPrompt visible={hasScrolled} />
       <UpdatePrompt />
     </div>
   );

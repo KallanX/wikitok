@@ -164,6 +164,29 @@ export function extractGallery(html: string): { src: string; alt: string }[] {
   return images.slice(0, 12);
 }
 
+export function plainTextFromHtml(html: string): string {
+  if (typeof DOMParser === "undefined" || !html) return "";
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  return (doc.body.textContent || "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+export function sectionText(html: string, headingId: string): string {
+  if (typeof DOMParser === "undefined" || !html || !headingId) return "";
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const heading = doc.getElementById(headingId);
+  if (!heading) return "";
+  const level = Number(heading.tagName.replace(/\D/g, "")) || 2;
+  const parts = [heading.textContent || ""];
+  let node = heading.nextElementSibling;
+  while (node) {
+    const nextLevel = Number(node.tagName.replace(/\D/g, ""));
+    if (nextLevel && nextLevel <= level) break;
+    parts.push(node.textContent || "");
+    node = node.nextElementSibling;
+  }
+  return parts.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 export function titleFromWikiHref(href: string, articleUrl: string): string | null {
   try {
     const base = new URL(articleUrl);

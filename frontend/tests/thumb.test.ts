@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ambientThumb } from "../src/lib/thumb";
+import { ambientThumb, isOpaquePhoto } from "../src/lib/thumb";
 
 describe("ambientThumb", () => {
   it("asks Wikimedia for a tiny backdrop", () => {
@@ -8,6 +8,11 @@ describe("ambientThumb", () => {
         "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Cat.jpg/800px-Cat.jpg"
       )
     ).toBe("https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Cat.jpg/40px-Cat.jpg");
+  });
+
+  it("treats jpeg thumbnails as opaque photos", () => {
+    expect(isOpaquePhoto("https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Cat.jpg/800px-Cat.jpg")).toBe(true);
+    expect(isOpaquePhoto("https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Logo.png/800px-Logo.png")).toBe(false);
   });
 
   it("keeps a query string", () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { prepareWikipediaHtml } from "../src/lib/wikiHtml";
+import { prepareWikipediaHtml, sectionText } from "../src/lib/wikiHtml";
 
 describe("prepareWikipediaHtml", () => {
   it("strips active content and inline styles, and rewrites media URLs", () => {
@@ -26,5 +26,11 @@ describe("prepareWikipediaHtml", () => {
     expect(clean).toContain("https://upload.wikimedia.org/cat.jpg 2x");
     expect(clean).toContain("wiki-table-wrapper");
     expect(clean).toContain("Hello");
+  });
+
+  it("reads one section without the following heading", () => {
+    const html = `<h2 id="history">History</h2><p>Began in 1900.</p><h2 id="later">Later</h2><p>Continued.</p>`;
+    expect(sectionText(html, "history")).toContain("Began in 1900.");
+    expect(sectionText(html, "history")).not.toContain("Continued");
   });
 });

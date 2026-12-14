@@ -5,6 +5,7 @@ export const FEED_TOPICS = [
   { id: "all", label: "Random" },
   { id: "popular", label: "Popular" },
   { id: "today", label: "Today" },
+  { id: "foryou", label: "For you" },
   { id: "science", label: "Science" },
   { id: "history", label: "History" },
   { id: "nature", label: "Nature" },

@@ -14,7 +14,7 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBound
   render() {
     if (!this.state.error) return this.props.children;
     return (
-      <div className="h-[100dvh] bg-black text-white flex flex-col items-center justify-center gap-4 p-6 text-center">
+      <div className="feed-screen bg-black text-white flex flex-col items-center justify-center gap-4 p-6 text-center">
         <h1 className="text-xl font-bold">Something went wrong</h1>
         <p className="text-sm text-white/70 max-w-sm">
           WikiTok hit an unexpected error. Reloading clears it.

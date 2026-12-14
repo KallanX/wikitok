@@ -1,12 +1,22 @@
 import type { Language } from "../languages";
+import { APP_VERSION } from "../version";
 import type { WikiArticle, WikiThumbnail } from "./article";
 import { likeKey } from "./likeKey";
 import { isDisambiguation, looksSensitive } from "./sensitive";
+import {
+  daysBefore,
+  FEED_PAGE_SIZE,
+  POPULAR_LOOKBACK_DAYS,
+  previousUtcDay,
+  splitUtcDay,
+  yesterdayUtcDay,
+  type FeedCursor,
+} from "./feedCursor";
 import { topicDiscoveryQuery, topicSearchTerm } from "./topics";
 import { withVariant } from "./variantUrl";
 
 const API_HEADERS = {
-  "Api-User-Agent": "WikiTok/1.3.0 (https://github.com/KallanX/wikitok)",
+  "Api-User-Agent": `WikiTok/${APP_VERSION} (https://github.com/KallanX/wikitok)`,
 };
 const REQUEST_TIMEOUT_MS = 12_000;
 
@@ -52,7 +62,22 @@ export interface FeedLoad {
   timedOut: boolean;
   failed: boolean;
   exhausted: boolean;
+  cursor: FeedCursor | null;
+  needsLikes: boolean;
 }
+
+interface PageBatch extends FeedBatch {
+  nextOffset?: string;
+}
+
+const EMPTY_LOAD: FeedLoad = {
+  articles: [],
+  timedOut: false,
+  failed: false,
+  exhausted: false,
+  cursor: null,
+  needsLikes: false,
+};
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -206,13 +231,15 @@ async function queryPages(
   hideSensitive: boolean,
   seen: Set<number>,
   hidden: Set<string>
-): Promise<FeedBatch> {
+): Promise<PageBatch> {
   const result = await safeWiki(queryUrl(lang.api, { ...PAGE_FIELDS, ...params }), signal);
   if (!result.data) return result;
+  const offset = (result.data as QueryPayload).continue?.gsroffset;
   return {
     articles: keepFresh(pagesFromPayload(result.data, lang, hideSensitive), seen, hidden),
     timedOut: false,
     failed: false,
+    nextOffset: offset == null || offset === "" ? undefined : String(offset),
   };
 }
 
@@ -239,21 +266,23 @@ export async function fetchTopicBatch(
   signal: AbortSignal,
   hideSensitive: boolean,
   seen: Set<number>,
-  hidden: Set<string>
-): Promise<FeedBatch> {
+  hidden: Set<string>,
+  offset?: string
+): Promise<PageBatch> {
   const discovery = topicDiscoveryQuery(topic);
-  const queries = discovery ? [discovery, topicSearchTerm(topic, lang.id)] : [topicSearchTerm(topic, lang.id)];
-  let last: FeedBatch = { articles: [], timedOut: false, failed: true };
+  const fallback = topicSearchTerm(topic, lang.id);
+  const queries = offset ? [discovery ?? fallback] : discovery ? [discovery, fallback] : [fallback];
+  let last: PageBatch = { articles: [], timedOut: false, failed: true };
   for (const search of queries) {
     const params: Record<string, string> = {
       generator: "search",
       gsrsearch: search,
       gsrnamespace: "0",
-      gsrlimit: "20",
+      gsrlimit: String(FEED_PAGE_SIZE),
     };
-    if (search.startsWith("articletopic:")) params.gsrsort = "random";
+    if (offset) params.gsroffset = offset;
     last = await queryPages(lang, params, signal, hideSensitive, seen, hidden);
-    if (last.articles.length > 0 || last.timedOut || last.failed) return last;
+    if (last.articles.length > 0 || last.timedOut || last.failed || last.nextOffset) return last;
   }
   return last;
 }
@@ -262,31 +291,11 @@ function projectName(lang: Language): string {
   return new URL(lang.api).host.replace(/\.org$/, "");
 }
 
-function yesterdayUtc(now = new Date()): { year: string; month: string; day: string } {
-  const date = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-  return {
-    year: String(date.getUTCFullYear()),
-    month: String(date.getUTCMonth() + 1).padStart(2, "0"),
-    day: String(date.getUTCDate()).padStart(2, "0"),
-  };
-}
+const popularTitleCache = new Map<string, string[]>();
+const todayArticleCache = new Map<string, WikiArticle[]>();
 
-export async function fetchPopularArticles(
-  lang: Language,
-  signal: AbortSignal,
-  hideSensitive: boolean,
-  seen: Set<number>,
-  hidden: Set<string>,
-  now = new Date()
-): Promise<FeedBatch> {
-  const { year, month, day } = yesterdayUtc(now);
-  const url = `https://wikimedia.org/api/rest_v1/metrics/pageviews/top/${projectName(lang)}/all-access/${year}/${month}/${day}`;
-  // The pageview host rejects the custom Api-User-Agent preflight, so this call stays header-free.
-  const result = await safeWiki(url, signal, {});
-  if (!result.data) return result;
-  const payload = result.data as {
-    items?: { articles?: { article?: string }[] }[];
-  };
+function titlesFromPopularPayload(data: unknown): string[] {
+  const payload = data as { items?: { articles?: { article?: string }[] }[] };
   const titles: string[] = [];
   for (const item of payload.items?.[0]?.articles ?? []) {
     const name = item.article || "";
@@ -299,17 +308,27 @@ export async function fetchPopularArticles(
       continue;
     }
     titles.push(name.replace(/_/g, " "));
-    if (titles.length >= 20) break;
+    if (titles.length >= 200) break;
   }
-  if (titles.length === 0) return { articles: [], timedOut: false, failed: false };
-  return queryPages(
-    lang,
-    { titles: titles.join("|") },
-    signal,
-    hideSensitive,
-    seen,
-    hidden
-  );
+  return titles;
+}
+
+async function popularTitleList(
+  lang: Language,
+  day: string,
+  signal: AbortSignal
+): Promise<FeedBatch & { titles: string[] }> {
+  const key = `${lang.id}:${day}`;
+  const cached = popularTitleCache.get(key);
+  if (cached) return { articles: [], timedOut: false, failed: false, titles: cached };
+  const parts = splitUtcDay(day);
+  const url = `https://wikimedia.org/api/rest_v1/metrics/pageviews/top/${projectName(lang)}/all-access/${parts.year}/${parts.month}/${parts.day}`;
+  // The pageview host rejects the custom Api-User-Agent preflight, so this call stays header-free.
+  const result = await safeWiki(url, signal, {});
+  if (!result.data) return { ...result, titles: [] };
+  const titles = titlesFromPopularPayload(result.data);
+  popularTitleCache.set(key, titles);
+  return { articles: [], timedOut: false, failed: false, titles };
 }
 
 interface FeedPage {
@@ -356,24 +375,50 @@ function pagesFromOnThisDay(data: unknown, lang: Language, hideSensitive: boolea
   return articles;
 }
 
-export async function fetchOnThisDay(
+async function onThisDayList(
   lang: Language,
   signal: AbortSignal,
   hideSensitive: boolean,
-  seen: Set<number>,
-  hidden: Set<string>,
   now = new Date()
 ): Promise<FeedBatch> {
   const month = String(now.getUTCMonth() + 1).padStart(2, "0");
   const day = String(now.getUTCDate()).padStart(2, "0");
+  const key = `${lang.id}:${month}/${day}:${hideSensitive}`;
+  const cached = todayArticleCache.get(key);
+  if (cached) return { articles: cached, timedOut: false, failed: false };
   const host = new URL(lang.api).host;
   const result = await safeWiki(`https://${host}/api/rest_v1/feed/onthisday/all/${month}/${day}`, signal);
   if (!result.data) return result;
-  return {
-    articles: keepFresh(dedupe(pagesFromOnThisDay(result.data, lang, hideSensitive)), seen, hidden),
-    timedOut: false,
-    failed: false,
+  const articles = dedupe(pagesFromOnThisDay(result.data, lang, hideSensitive));
+  todayArticleCache.set(key, articles);
+  return { articles, timedOut: false, failed: false };
+}
+
+export async function fetchParsedHtml(
+  lang: Language,
+  article: { pageid?: number; title?: string },
+  signal: AbortSignal
+): Promise<string> {
+  const load = async (query: Record<string, string>) => {
+    const result = await safeWiki(
+      queryUrl(lang.api, {
+        action: "parse",
+        prop: "text",
+        variant: lang.id,
+        ...query,
+      }),
+      signal
+    );
+    const data = result.data as { parse?: { text?: { "*"?: string } } } | undefined;
+    return data?.parse?.text?.["*"] || "";
   };
+
+  if (article.pageid) {
+    const html = await load({ pageid: String(article.pageid) });
+    if (html) return html;
+  }
+  if (article.title) return load({ page: article.title });
+  return "";
 }
 
 export async function fetchArticlesByTitles(
@@ -492,6 +537,165 @@ export async function fetchRelatedArticles(
   return batch.articles.filter((article) => article.title !== title);
 }
 
+function pageLoad(batch: PageBatch, cursor: FeedCursor | null): FeedLoad {
+  const finished = !batch.nextOffset && !batch.failed && !batch.timedOut;
+  return {
+    articles: batch.articles,
+    timedOut: batch.timedOut,
+    failed: batch.failed && batch.articles.length === 0,
+    exhausted: finished,
+    cursor: finished ? null : cursor,
+    needsLikes: false,
+  };
+}
+
+async function loadPopular(input: {
+  lang: Language;
+  signal: AbortSignal;
+  hideSensitive: boolean;
+  seen: Set<number>;
+  hidden: Set<string>;
+  cursor: FeedCursor | null;
+  now: Date;
+}): Promise<FeedLoad> {
+  const start = yesterdayUtcDay(input.now);
+  let day = input.cursor?.day ?? start;
+  let index = input.cursor?.index ?? 0;
+  for (let hop = 0; hop < 6; hop += 1) {
+    if (daysBefore(start, day) > POPULAR_LOOKBACK_DAYS) return { ...EMPTY_LOAD, exhausted: true };
+    const listed = await popularTitleList(input.lang, day, input.signal);
+    if (listed.timedOut || listed.failed) {
+      return { ...EMPTY_LOAD, timedOut: listed.timedOut, failed: listed.failed, cursor: { day, index } };
+    }
+    if (index >= listed.titles.length) {
+      day = previousUtcDay(day);
+      index = 0;
+      continue;
+    }
+    const slice = listed.titles.slice(index, index + FEED_PAGE_SIZE);
+    const batch = await queryPages(
+      input.lang,
+      { titles: slice.join("|") },
+      input.signal,
+      input.hideSensitive,
+      input.seen,
+      input.hidden
+    );
+    if (batch.timedOut || batch.failed) {
+      return { ...EMPTY_LOAD, timedOut: batch.timedOut, failed: batch.failed, cursor: { day, index } };
+    }
+    const nextIndex = index + slice.length;
+    const cursor =
+      nextIndex >= listed.titles.length ? { day: previousUtcDay(day), index: 0 } : { day, index: nextIndex };
+    const finished = daysBefore(start, cursor.day ?? day) > POPULAR_LOOKBACK_DAYS;
+    if (batch.articles.length > 0) {
+      return {
+        articles: batch.articles,
+        timedOut: false,
+        failed: false,
+        exhausted: finished,
+        cursor: finished ? null : cursor,
+        needsLikes: false,
+      };
+    }
+    if (finished) return { ...EMPTY_LOAD, exhausted: true };
+    day = cursor.day ?? day;
+    index = cursor.index ?? 0;
+  }
+  const exhausted = daysBefore(start, day) > POPULAR_LOOKBACK_DAYS;
+  return { ...EMPTY_LOAD, exhausted, cursor: exhausted ? null : { day, index } };
+}
+
+async function loadToday(input: {
+  lang: Language;
+  signal: AbortSignal;
+  hideSensitive: boolean;
+  seen: Set<number>;
+  hidden: Set<string>;
+  cursor: FeedCursor | null;
+  now: Date;
+}): Promise<FeedLoad> {
+  const listed = await onThisDayList(input.lang, input.signal, input.hideSensitive, input.now);
+  if (listed.timedOut || listed.failed) {
+    return { ...EMPTY_LOAD, timedOut: listed.timedOut, failed: listed.failed, cursor: input.cursor };
+  }
+  let index = input.cursor?.index ?? 0;
+  let fresh: WikiArticle[] = [];
+  for (let hop = 0; hop < 6 && index < listed.articles.length && fresh.length === 0; hop += 1) {
+    const slice = listed.articles.slice(index, index + FEED_PAGE_SIZE);
+    index += slice.length;
+    fresh = keepFresh(slice, input.seen, input.hidden);
+  }
+  const exhausted = fresh.length === 0 && index >= listed.articles.length;
+  return {
+    articles: fresh,
+    timedOut: false,
+    failed: false,
+    exhausted,
+    cursor: exhausted ? null : { index },
+    needsLikes: false,
+  };
+}
+
+async function loadTopic(input: {
+  lang: Language;
+  topic: string;
+  signal: AbortSignal;
+  hideSensitive: boolean;
+  seen: Set<number>;
+  hidden: Set<string>;
+  cursor: FeedCursor | null;
+}): Promise<FeedLoad> {
+  let offset = input.cursor?.gsroffset;
+  let last: PageBatch = { articles: [], timedOut: false, failed: true };
+  for (let hop = 0; hop < 4; hop += 1) {
+    last = await fetchTopicBatch(
+      input.lang,
+      input.topic,
+      input.signal,
+      input.hideSensitive,
+      input.seen,
+      input.hidden,
+      offset
+    );
+    if (last.timedOut || last.failed) break;
+    if (last.articles.length > 0 || !last.nextOffset) break;
+    offset = last.nextOffset;
+  }
+  const cursor = last.nextOffset ? { gsroffset: last.nextOffset } : null;
+  return pageLoad(last, last.articles.length > 0 || last.nextOffset ? cursor : null);
+}
+
+async function loadForYou(input: {
+  lang: Language;
+  signal: AbortSignal;
+  hideSensitive: boolean;
+  seen: Set<number>;
+  hidden: Set<string>;
+  cursor: FeedCursor | null;
+  seeds: string[];
+}): Promise<FeedLoad> {
+  const seeds = input.seeds.map((title) => title.trim()).filter(Boolean).slice(0, 5);
+  if (seeds.length === 0) return { ...EMPTY_LOAD, exhausted: true, needsLikes: true };
+  let offset = input.cursor?.gsroffset;
+  let last: PageBatch = { articles: [], timedOut: false, failed: true };
+  for (let hop = 0; hop < 4; hop += 1) {
+    const params: Record<string, string> = {
+      generator: "search",
+      gsrsearch: `morelike:${seeds.join("|")}`,
+      gsrnamespace: "0",
+      gsrlimit: String(FEED_PAGE_SIZE),
+    };
+    if (offset) params.gsroffset = offset;
+    last = await queryPages(input.lang, params, input.signal, input.hideSensitive, input.seen, input.hidden);
+    if (last.timedOut || last.failed) break;
+    if (last.articles.length > 0 || !last.nextOffset) break;
+    offset = last.nextOffset;
+  }
+  const cursor = last.nextOffset ? { gsroffset: last.nextOffset } : null;
+  return pageLoad(last, last.articles.length > 0 || last.nextOffset ? cursor : null);
+}
+
 export async function loadFeed(input: {
   lang: Language;
   topic: string;
@@ -499,15 +703,22 @@ export async function loadFeed(input: {
   hideSensitive: boolean;
   seen: Set<number>;
   hidden: Set<string>;
+  cursor?: FeedCursor | null;
+  seeds?: string[];
+  now?: Date;
 }): Promise<FeedLoad> {
   const { lang, topic, signal, hideSensitive, hidden } = input;
   const seen = new Set(input.seen);
-  if (topic === "popular" || topic === "today") {
-    const batch =
-      topic === "popular"
-        ? await fetchPopularArticles(lang, signal, hideSensitive, seen, hidden)
-        : await fetchOnThisDay(lang, signal, hideSensitive, seen, hidden);
-    return { ...batch, exhausted: !batch.failed && !batch.timedOut };
+  const cursor = input.cursor ?? null;
+  const now = input.now ?? new Date();
+  if (topic === "popular") {
+    return loadPopular({ lang, signal, hideSensitive, seen, hidden, cursor, now });
+  }
+  if (topic === "today") {
+    return loadToday({ lang, signal, hideSensitive, seen, hidden, cursor, now });
+  }
+  if (topic === "foryou") {
+    return loadForYou({ lang, signal, hideSensitive, seen, hidden, cursor, seeds: input.seeds ?? [] });
   }
   if (topic === "all") {
     let collected: WikiArticle[] = [];
@@ -524,24 +735,15 @@ export async function loadFeed(input: {
       for (const article of collected) seen.add(article.pageid);
       if (timedOut && collected.length > 0) break;
     }
-    return { articles: collected, timedOut, failed: failed && collected.length === 0, exhausted: false };
+    return {
+      articles: collected,
+      timedOut,
+      failed: failed && collected.length === 0,
+      exhausted: false,
+      cursor: null,
+      needsLikes: false,
+    };
   }
 
-  let collected: WikiArticle[] = [];
-  let timedOut = false;
-  let failed = false;
-  for (let attempt = 0; attempt < 4 && collected.length === 0; attempt += 1) {
-    const batch = await fetchTopicBatch(lang, topic, signal, hideSensitive, seen, hidden);
-    timedOut = timedOut || batch.timedOut;
-    failed = failed || batch.failed;
-    collected = dedupe([...collected, ...batch.articles]);
-    for (const article of collected) seen.add(article.pageid);
-    if (timedOut || failed) break;
-  }
-  return {
-    articles: collected,
-    timedOut,
-    failed: failed && collected.length === 0,
-    exhausted: false,
-  };
+  return loadTopic({ lang, topic, signal, hideSensitive, seen, hidden, cursor });
 }

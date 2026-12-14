@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useCallback, ReactNode } from "react";
 import type { WikiArticle } from "../lib/article";
+import { cacheArticleHtml } from "../lib/articleStore";
 import { likeKey, type LikeIdentity } from "../lib/likeKey";
 import { LikedArticlesContext } from "../hooks/useLikedArticles";
 
@@ -51,12 +52,13 @@ export function LikedArticlesProvider({ children }: { children: ReactNode }) {
 
   const toggleLike = useCallback((article: WikiArticle) => {
     const key = likeKey(article);
+    if (!keys.has(key)) void cacheArticleHtml(article);
     setLikedArticles((prev) => {
       const alreadyLiked = prev.some((item) => likeKey(item) === key);
       if (alreadyLiked) return prev.filter((item) => likeKey(item) !== key);
       return [article, ...prev];
     });
-  }, []);
+  }, [keys]);
 
   const isLiked = useCallback((article: LikeIdentity) => keys.has(likeKey(article)), [keys]);
 
@@ -65,6 +67,28 @@ export function LikedArticlesProvider({ children }: { children: ReactNode }) {
     const cleaned = collections.map((name) => name.trim()).filter(Boolean).slice(0, 8);
     setLikedArticles((prev) =>
       prev.map((item) => (likeKey(item) === key ? { ...item, collections: cleaned } : item))
+    );
+  }, []);
+
+  const renameCollection = useCallback((from: string, to: string) => {
+    const nextName = to.trim();
+    if (!from || !nextName || from === nextName) return;
+    setLikedArticles((prev) =>
+      prev.map((item) => {
+        const names = item.collections ?? [];
+        if (!names.includes(from)) return item;
+        const collections = Array.from(new Set(names.map((name) => (name === from ? nextName : name))));
+        return { ...item, collections };
+      })
+    );
+  }, []);
+
+  const deleteCollection = useCallback((name: string) => {
+    setLikedArticles((prev) =>
+      prev.map((item) => {
+        const collections = (item.collections ?? []).filter((entry) => entry !== name);
+        return collections.length === (item.collections ?? []).length ? item : { ...item, collections };
+      })
     );
   }, []);
 
@@ -86,8 +110,17 @@ export function LikedArticlesProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo(
-    () => ({ likedArticles, toggleLike, isLiked, storageWarning, setCollections, importLikes }),
-    [likedArticles, toggleLike, isLiked, storageWarning, setCollections, importLikes]
+    () => ({
+      likedArticles,
+      toggleLike,
+      isLiked,
+      storageWarning,
+      setCollections,
+      renameCollection,
+      deleteCollection,
+      importLikes,
+    }),
+    [likedArticles, toggleLike, isLiked, storageWarning, setCollections, renameCollection, deleteCollection, importLikes]
   );
 
   return <LikedArticlesContext.Provider value={value}>{children}</LikedArticlesContext.Provider>;

@@ -9,13 +9,19 @@ import {
   ChevronUp,
   Loader2,
   Languages,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 import type { WikiArticle } from "./WikiCard";
 import { useLikedArticles } from "../hooks/useLikedArticles";
 import { useLocalization } from "../hooks/useLocalization";
 import { useDialogBehavior } from "../hooks/useDialogBehavior";
 import { useShareArticle } from "../hooks/useShareArticle";
-import { extractGallery, extractOutline, prepareWikipediaHtml, titleFromWikiHref } from "../lib/wikiHtml";
+import { extractGallery, extractOutline, plainTextFromHtml, prepareWikipediaHtml, sectionText, titleFromWikiHref } from "../lib/wikiHtml";
+import { loadCachedArticle, saveCachedArticle } from "../lib/articleStore";
+import { likeKey } from "../lib/likeKey";
+import { loadReaderScroll, loadReaderStyle, saveReaderScroll, saveReaderStyle, type ReaderTextSize } from "../lib/readingMemory";
+import { speakPlainText, whenVoicesReady } from "../lib/speech";
 import { isRtlLanguage, languageFromId, languageIdFromArticle } from "../lib/language";
 import { prefersReducedMotion } from "../lib/motion";
 import { fetchArticlesByTitles, fetchLangLinks, type LangLink } from "../lib/wikiFeed";
@@ -71,6 +77,8 @@ export function ReaderModal({
   const [langLinks, setLangLinks] = useState<LangLink[]>([]);
   const [showLangs, setShowLangs] = useState(false);
   const [loadingLangs, setLoadingLangs] = useState(false);
+  const [readerStyle, setReaderStyle] = useState(loadReaderStyle);
+  const [listening, setListening] = useState(false);
 
   const [dragY, setDragY] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
@@ -91,8 +99,54 @@ export function ReaderModal({
     return () => {
       cancelAnimationFrame(raf);
       if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
     };
   }, []);
+
+  useEffect(() => {
+    const node = contentRef.current;
+    const key = likeKey(article);
+    if (!node) return;
+    const saved = loadReaderScroll(key);
+    if (saved > 0) node.scrollTop = saved;
+    let timer = 0;
+    const onScroll = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => saveReaderScroll(key, node.scrollTop), 180);
+    };
+    node.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      window.clearTimeout(timer);
+      saveReaderScroll(key, node.scrollTop);
+      node.removeEventListener("scroll", onScroll);
+    };
+  }, [article, fullHtml]);
+
+  const updateStyle = (size: ReaderTextSize, serif: boolean) => {
+    const next = { size, serif };
+    setReaderStyle(next);
+    saveReaderStyle(next);
+  };
+
+  const listenTo = async (text: string) => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    if (listening) {
+      window.speechSynthesis.cancel();
+      setListening(false);
+      return;
+    }
+    const spoken = text.trim();
+    if (!spoken) return;
+    await whenVoicesReady();
+    setListening(true);
+    speakPlainText({
+      text: spoken,
+      lang: articleLanguageId,
+      rate: 1,
+      onend: () => setListening(false),
+      onerror: () => setListening(false),
+    });
+  };
 
   const handleClose = useCallback(() => {
     if (isClosing) return;
@@ -267,6 +321,14 @@ export function ReaderModal({
       return;
     }
 
+    const cacheKey = likeKey(article);
+    const cached = await loadCachedArticle(cacheKey);
+    if (cached && typeof navigator !== "undefined" && !navigator.onLine) {
+      setFullHtml(cached);
+      setIsExpanded(true);
+      return;
+    }
+
     setLoadingFullText(true);
     setLoadError(null);
 
@@ -291,7 +353,12 @@ export function ReaderModal({
       if (!rawHtml && article.title) rawHtml = await load({ page: article.title });
 
       if (rawHtml.trim().length > 0) {
-        setFullHtml(prepareWikipediaHtml(rawHtml, article.url));
+        const html = prepareWikipediaHtml(rawHtml, article.url);
+        setFullHtml(html);
+        setIsExpanded(true);
+        void saveCachedArticle(cacheKey, html);
+      } else if (cached) {
+        setFullHtml(cached);
         setIsExpanded(true);
       } else {
         setLoadError(
@@ -300,9 +367,14 @@ export function ReaderModal({
       }
     } catch (error) {
       console.error("Error loading full Wikipedia text:", error);
-      setLoadError(
-        "Network error loading full article. Please check your connection or read on Wikipedia."
-      );
+      if (cached) {
+        setFullHtml(cached);
+        setIsExpanded(true);
+      } else {
+        setLoadError(
+          "Network error loading full article. Please check your connection or read on Wikipedia."
+        );
+      }
     } finally {
       setLoadingFullText(false);
     }
@@ -479,7 +551,9 @@ export function ReaderModal({
           onTouchEnd={handleContentTouchEnd}
           onTouchCancel={handleContentTouchEnd}
           onClick={onRichTextClick}
-          className="overflow-y-auto p-5 md:p-8 pb-[max(3.5rem,calc(env(safe-area-inset-bottom,0px)+2.5rem))] md:pb-8 space-y-5 text-white/90 overscroll-contain"
+          className={`overflow-y-auto p-5 md:p-8 pb-[max(3.5rem,calc(env(safe-area-inset-bottom,0px)+2.5rem))] md:pb-8 space-y-5 text-white/90 overscroll-contain ${
+            readerStyle.serif ? "reader-serif" : ""
+          } reader-size-${readerStyle.size}`}
         >
           {article.thumbnail?.source && (
             <div
@@ -510,6 +584,45 @@ export function ReaderModal({
             >
               <Languages className="w-3.5 h-3.5" />
               <span>Other languages</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void listenTo(
+                  fullHtml && isExpanded
+                    ? plainTextFromHtml(fullHtml)
+                    : `${article.displaytitle}. ${article.extract || ""}`
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/15 text-xs font-medium"
+              aria-pressed={listening}
+            >
+              {listening ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+              <span>{listening ? "Stop" : "Listen"}</span>
+            </button>
+            <div className="inline-flex items-center rounded-full bg-white/10 text-xs">
+              {(["sm", "md", "lg"] as const).map((size) => (
+                <button
+                  key={size}
+                  type="button"
+                  onClick={() => updateStyle(size, readerStyle.serif)}
+                  className={`px-2.5 py-1.5 ${readerStyle.size === size ? "text-white" : "text-white/50"}`}
+                  aria-pressed={readerStyle.size === size}
+                  aria-label={`${size} text`}
+                >
+                  {size === "sm" ? "A-" : size === "lg" ? "A+" : "A"}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => updateStyle(readerStyle.size, !readerStyle.serif)}
+              className={`px-3 py-1.5 rounded-full text-xs font-medium ${
+                readerStyle.serif ? "bg-white text-black" : "bg-white/10"
+              }`}
+              aria-pressed={readerStyle.serif}
+            >
+              Serif
             </button>
           </div>
 
@@ -558,16 +671,25 @@ export function ReaderModal({
               {outline.length > 0 && (
                 <nav aria-label="Contents" className="rounded-xl border border-white/10 bg-white/[0.03] p-3 space-y-1">
                   {outline.map((heading) => (
-                    <button
-                      key={heading.id}
-                      type="button"
-                      onClick={() => scrollToHeading(heading.id)}
-                      className={`block text-start text-sm text-blue-300 hover:text-blue-200 ${
-                        heading.level === 3 ? "ps-4 text-xs" : "font-medium"
-                      }`}
-                    >
-                      {heading.text}
-                    </button>
+                    <div key={heading.id} className={`flex items-center gap-2 ${heading.level === 3 ? "ps-4" : ""}`}>
+                      <button
+                        type="button"
+                        onClick={() => scrollToHeading(heading.id)}
+                        className={`flex-1 text-start text-sm text-blue-300 hover:text-blue-200 ${
+                          heading.level === 3 ? "text-xs" : "font-medium"
+                        }`}
+                      >
+                        {heading.text}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void listenTo(sectionText(fullHtml, heading.id))}
+                        className="text-white/40 hover:text-white"
+                        aria-label={`Listen to ${heading.text}`}
+                      >
+                        <Volume2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   ))}
                 </nav>
               )}

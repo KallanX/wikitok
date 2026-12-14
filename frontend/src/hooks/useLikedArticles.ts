@@ -8,6 +8,8 @@ export interface LikedArticlesContextType {
   isLiked: (article: LikeIdentity) => boolean;
   storageWarning: string | null;
   setCollections: (article: LikeIdentity, collections: string[]) => void;
+  renameCollection: (from: string, to: string) => void;
+  deleteCollection: (name: string) => void;
   importLikes: (value: unknown) => number;
 }
 

@@ -3,7 +3,8 @@ import { useLocalization } from "./useLocalization";
 import type { WikiArticle } from "../lib/article";
 import { likeKey } from "../lib/likeKey";
 import { languageFromId } from "../lib/language";
-import { loadHidden, loadSeen, rememberHidden } from "../lib/readingMemory";
+import type { FeedCursor } from "../lib/feedCursor";
+import { forgetHidden, loadHidden, loadSeen, rememberHidden } from "../lib/readingMemory";
 import { readFeedLocation } from "../lib/variantUrl";
 import {
   fetchArticleById,
@@ -38,12 +39,13 @@ function initialPageId(): number | null {
   return readFeedLocation(window.location.search).pageid ?? null;
 }
 
-export function useWikiArticles(hideSensitive = true) {
+export function useWikiArticles(hideSensitive = true, likeTitles: string[] = []) {
   const [articles, setArticles] = useState<WikiArticle[]>([]);
   const [loading, setLoading] = useState(true);
   const [isFetchingMore, setIsFetchingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [exhausted, setExhausted] = useState(false);
+  const [needsLikes, setNeedsLikes] = useState(false);
   const [topic, setTopic] = useState(initialTopic);
 
   const seenPageIds = useRef<Set<number>>(new Set());
@@ -59,12 +61,17 @@ export function useWikiArticles(hideSensitive = true) {
   const { currentLanguage } = useLocalization();
   const languageRef = useRef(currentLanguage);
   const topicRef = useRef(topic);
+  const cursorRef = useRef<FeedCursor | null>(null);
+  const fetchRef = useRef<(isInitial?: boolean) => Promise<void>>(async () => {});
+  const likeTitlesRef = useRef(likeTitles);
+  const emptyChainRef = useRef(0);
 
   useEffect(() => {
     articlesRef.current = articles;
     hideSensitiveRef.current = hideSensitive;
     languageRef.current = currentLanguage;
     topicRef.current = topic;
+    likeTitlesRef.current = likeTitles;
   });
 
   const remember = useCallback((batch: WikiArticle[]) => {
@@ -115,9 +122,13 @@ export function useWikiArticles(hideSensitive = true) {
         hideSensitive: hideSensitiveRef.current,
         seen: seenPageIds.current,
         hidden: hiddenKeys.current,
+        cursor: cursorRef.current,
+        seeds: likeTitlesRef.current,
       });
       if (!stillCurrent()) return;
 
+      cursorRef.current = loaded.cursor;
+      setNeedsLikes(loaded.needsLikes);
       const fresh = pinned
         ? [pinned, ...loaded.articles.filter((article) => article.pageid !== pinned?.pageid)]
         : loaded.articles;
@@ -128,17 +139,28 @@ export function useWikiArticles(hideSensitive = true) {
         setExhausted(true);
       }
       if (fresh.length > 0) {
+        emptyChainRef.current = 0;
         setArticles((prev) => {
           const keys = new Set(prev.map((article) => likeKey(article)));
           const next = fresh.filter((article) => !keys.has(likeKey(article)));
           return [...prev, ...next];
         });
-      } else if (!loaded.exhausted) {
+      } else if (loaded.needsLikes || loaded.exhausted) {
+        emptyChainRef.current = 0;
+      } else if (loaded.failed || loaded.timedOut) {
         const message = loaded.timedOut
           ? "The Wikipedia request timed out. Try again."
           : "Couldn't load articles. Check your connection and try again.";
         errorRef.current = message;
         setError(message);
+      } else if (loaded.cursor && emptyChainRef.current < 4) {
+        emptyChainRef.current += 1;
+        queueMicrotask(() => {
+          void fetchRef.current(false);
+        });
+      } else {
+        exhaustedRef.current = true;
+        setExhausted(true);
       }
     } catch (error) {
       if (!stillCurrent()) return;
@@ -159,6 +181,10 @@ export function useWikiArticles(hideSensitive = true) {
     }
   }, [remember]);
 
+  useEffect(() => {
+    fetchRef.current = fetchArticles;
+  }, [fetchArticles]);
+
   const resetAndFetch = useCallback(() => {
     generationRef.current += 1;
     abortRef.current?.abort();
@@ -167,6 +193,9 @@ export function useWikiArticles(hideSensitive = true) {
     hiddenKeys.current = new Set(loadHidden());
     exhaustedRef.current = false;
     errorRef.current = null;
+    cursorRef.current = null;
+    emptyChainRef.current = 0;
+    setNeedsLikes(false);
     isFetchingRef.current = false;
     setArticles([]);
     setError(null);
@@ -209,7 +238,22 @@ export function useWikiArticles(hideSensitive = true) {
     setArticles((prev) => prev.filter((item) => likeKey(item) !== key));
   }, []);
 
+  const restoreArticle = useCallback((article: WikiArticle, index: number) => {
+    const key = likeKey(article);
+    hiddenKeys.current.delete(key);
+    forgetHidden(key);
+    setArticles((prev) => {
+      if (prev.some((item) => likeKey(item) === key)) return prev;
+      const next = prev.slice();
+      next.splice(Math.max(0, Math.min(index, next.length)), 0, article);
+      return next;
+    });
+  }, []);
+
   const loadRelated = useCallback(async (article: WikiArticle) => {
+    const gen = generationRef.current;
+    const langId = languageRef.current.id;
+    const activeTopic = topicRef.current;
     const controller = new AbortController();
     const lang = languageFromId(article.lang) ?? languageRef.current;
     const related = await fetchRelatedArticles(
@@ -220,18 +264,24 @@ export function useWikiArticles(hideSensitive = true) {
       seenPageIds.current,
       hiddenKeys.current
     );
+    if (generationRef.current !== gen || languageRef.current.id !== langId || topicRef.current !== activeTopic) {
+      return 0;
+    }
     if (related.length === 0) return 0;
     remember(related);
+    let inserted = 0;
     setArticles((prev) => {
       const index = prev.findIndex((item) => likeKey(item) === likeKey(article));
       const insertAt = index === -1 ? prev.length : index + 1;
       const keys = new Set(prev.map((item) => likeKey(item)));
       const fresh = related.filter((item) => !keys.has(likeKey(item)));
+      inserted = fresh.length;
+      if (fresh.length === 0) return prev;
       const next = prev.slice();
       next.splice(insertAt, 0, ...fresh);
       return next;
     });
-    return related.length;
+    return inserted;
   }, [remember]);
 
   return {
@@ -240,12 +290,14 @@ export function useWikiArticles(hideSensitive = true) {
     isFetchingMore,
     error,
     exhausted,
+    needsLikes,
     topic,
     setTopic,
     fetchArticles: loadMore,
     retry,
     openArticle,
     dismissArticle,
+    restoreArticle,
     loadRelated,
   };
 }
